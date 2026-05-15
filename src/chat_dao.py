@@ -14,7 +14,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import zstandard
+
 from .db_decryptor import DecryptedDBManager
+
+
+def _try_decompress(data: bytes) -> bytes:
+    """尝试使用 zstd 解压数据，如果失败则返回原数据。"""
+    if not data:
+        return data
+    try:
+        dctx = zstandard.ZstdDecompressor()
+        return dctx.decompress(data)
+    except Exception:
+        return data
 
 
 @dataclass
@@ -276,6 +289,18 @@ class ChatDAO:
                     else:
                         is_sender = 1 if real_sender_id == 3 else 0
 
+                    # 尝试 zstd 解压再解码
+                    def _safe_decode(raw):
+                        if raw is None:
+                            return None
+                        if isinstance(raw, str):
+                            return raw
+                        decompressed = _try_decompress(raw)
+                        try:
+                            return decompressed.decode("utf-8")
+                        except Exception:
+                            return decompressed.decode("utf-8", errors="replace")
+
                     msg = Message(
                         localId=local_id,
                         TalkerId=real_sender_id,
@@ -285,11 +310,9 @@ class ChatDAO:
                         IsSender=is_sender,
                         CreateTime=create_time,
                         StrTalker=talker,
-                        StrContent=content if isinstance(content, str) else (
-                            content.decode("utf-8", errors="replace") if isinstance(content, bytes) else None
-                        ),
-                        CompressContent=compress if isinstance(compress, bytes) else (
-                            compress.encode("utf-8", errors="replace") if isinstance(compress, str) and compress else None
+                        StrContent=_safe_decode(content),
+                        CompressContent=_try_decompress(compress) if isinstance(compress, bytes) else (
+                            _try_decompress(compress.encode("utf-8")) if isinstance(compress, str) and compress else None
                         ),
                         BytesExtra=extra if isinstance(extra, bytes) else None,
                     )
@@ -384,6 +407,17 @@ class ChatDAO:
         else:
             is_sender = 1 if real_sender_id == 3 else 0
 
+        def _safe_decode(raw):
+            if raw is None:
+                return None
+            if isinstance(raw, str):
+                return raw
+            decompressed = _try_decompress(raw)
+            try:
+                return decompressed.decode("utf-8")
+            except Exception:
+                return decompressed.decode("utf-8", errors="replace")
+
         return Message(
             localId=local_id,
             TalkerId=real_sender_id,
@@ -393,9 +427,9 @@ class ChatDAO:
             IsSender=is_sender,
             CreateTime=create_time,
             StrTalker=talker,
-            StrContent=content if isinstance(content, str) else None,
-            CompressContent=compress if isinstance(compress, bytes) else (
-                compress.encode() if isinstance(compress, str) and compress else None
+            StrContent=_safe_decode(content),
+            CompressContent=_try_decompress(compress) if isinstance(compress, bytes) else (
+                _try_decompress(compress.encode("utf-8")) if isinstance(compress, str) and compress else None
             ),
             BytesExtra=extra if isinstance(extra, bytes) else None,
         )

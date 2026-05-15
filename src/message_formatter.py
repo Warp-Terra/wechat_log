@@ -52,8 +52,19 @@ class MessageFormatter:
         """格式化消息内容为可读的字符串"""
         from .chat_dao import Message
 
+        # 富媒体消息优先使用 CompressContent（解压后的 XML/文本）
+        raw_content = msg.StrContent
+        if msg.CompressContent:
+            if isinstance(msg.CompressContent, bytes):
+                try:
+                    raw_content = msg.CompressContent.decode("utf-8")
+                except Exception:
+                    raw_content = msg.CompressContent.decode("utf-8", errors="replace")
+            else:
+                raw_content = str(msg.CompressContent)
+
         if msg.Type == Message.TYPE_TEXT:
-            return msg.StrContent or ""
+            return raw_content or ""
 
         if msg.Type == Message.TYPE_IMAGE:
             return "[图片]"
@@ -74,14 +85,25 @@ class MessageFormatter:
             return "[位置]"
 
         if msg.Type == Message.TYPE_SYSTEM:
-            return msg.StrContent or "[系统消息]"
+            return raw_content or "[系统消息]"
 
-        return msg.StrContent or f"[未知消息类型: {msg.Type}]"
+        return raw_content or f"[未知消息类型: {msg.Type}]"
 
     @classmethod
     def _format_link_message(cls, msg) -> str:
         """格式化链接/文件消息"""
-        content = msg.StrContent or ""
+        # 优先使用 CompressContent（解压后的 XML/文本）
+        if msg.CompressContent:
+            if isinstance(msg.CompressContent, bytes):
+                try:
+                    content = msg.CompressContent.decode("utf-8")
+                except Exception:
+                    content = msg.CompressContent.decode("utf-8", errors="replace")
+            else:
+                content = str(msg.CompressContent)
+        else:
+            content = msg.StrContent or ""
+
         parsed = cls.parse_xml(content)
 
         if not parsed:
@@ -114,7 +136,16 @@ class MessageFormatter:
     @classmethod
     def get_link_info(cls, msg) -> dict:
         """获取链接消息的详细信息"""
-        content = msg.StrContent or ""
+        if msg.CompressContent:
+            if isinstance(msg.CompressContent, bytes):
+                try:
+                    content = msg.CompressContent.decode("utf-8")
+                except Exception:
+                    content = msg.CompressContent.decode("utf-8", errors="replace")
+            else:
+                content = str(msg.CompressContent)
+        else:
+            content = msg.StrContent or ""
         parsed = cls.parse_xml(content)
 
         return {
