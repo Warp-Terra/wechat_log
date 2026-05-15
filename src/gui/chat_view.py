@@ -1,7 +1,6 @@
 """聊天消息展示组件"""
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFont, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -16,6 +15,19 @@ from PyQt6.QtWidgets import (
 
 from ..chat_dao import ChatDAO, Contact, Message
 from ..message_formatter import MessageFormatter
+
+
+def _get_screen_width() -> int:
+    """获取屏幕可用宽度，用于初始气泡最大宽度计算"""
+    try:
+        screen = QApplication.primaryScreen()
+        if screen:
+            w = screen.availableGeometry().width()
+            if w > 0:
+                return w
+    except Exception:
+        pass
+    return 1920
 
 
 class MessageBubble(QWidget):
@@ -50,15 +62,18 @@ class MessageBubble(QWidget):
         avatar.setStyleSheet("font-size: 24px;")
         avatar.setFixedSize(36, 36)
 
-        # 消息内容 — 使用富文本 QLabel 更稳定
-        content_label = QLabel()
-        content_label.setTextFormat(Qt.TextFormat.PlainText)
-        content_label.setText(content)
-        content_label.setWordWrap(True)
-        content_label.setTextInteractionFlags(
+        # 文本对齐方向
+        h_align = Qt.AlignmentFlag.AlignRight if is_me else Qt.AlignmentFlag.AlignLeft
+
+        # 消息内容标签 —— 填满 wrapper 宽度，文字内部对齐
+        self.content_label = QLabel()
+        self.content_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.content_label.setText(content)
+        self.content_label.setWordWrap(True)
+        self.content_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        content_label.setStyleSheet(f"""
+        self.content_label.setStyleSheet(f"""
             QLabel {{
                 background-color: {'#95EC69' if is_me else '#FFFFFF'};
                 border: 1px solid {'#95EC69' if is_me else '#E5E5E5'};
@@ -68,31 +83,42 @@ class MessageBubble(QWidget):
                 color: #000;
             }}
         """)
-        content_label.setMaximumWidth(500)
-        content_label.setMinimumWidth(40)
-        content_label.adjustSize()
+        self.content_label.setMinimumWidth(40)
+        self.content_label.setAlignment(h_align)
 
-        # 时间和发送者
-        info_label = QLabel(f"{sender_name}  {time_str}")
-        info_label.setStyleSheet("font-size: 10px; color: #999;")
+        # 发送者和时间
+        self.info_label = QLabel(f"{sender_name}  {time_str}")
+        self.info_label.setStyleSheet("font-size: 10px; color: #999;")
+        self.info_label.setAlignment(h_align)
 
-        # 组装
+        # VBox 包裹 info + content
+        vbox = QVBoxLayout()
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(2)
+        vbox.addWidget(self.info_label)
+        vbox.addWidget(self.content_label)
+
+        # QWidget 容器承载 VBox，通过容器控制气泡最大宽度
+        self.content_wrapper = QWidget()
+        self.content_wrapper.setLayout(vbox)
+        initial_max = max(300, int(_get_screen_width() * 0.45))
+        self.content_wrapper.setMaximumWidth(initial_max)
+        self.content_wrapper.setMinimumWidth(40)
+
+        # 组装到外层 HBoxLayout
         if is_me:
             layout.addStretch()
-            vbox = QVBoxLayout()
-            vbox.setAlignment(Qt.AlignmentFlag.AlignRight)
-            vbox.addWidget(info_label, alignment=Qt.AlignmentFlag.AlignRight)
-            vbox.addWidget(content_label, alignment=Qt.AlignmentFlag.AlignRight)
-            layout.addLayout(vbox)
+            layout.addWidget(self.content_wrapper)
             layout.addWidget(avatar)
         else:
             layout.addWidget(avatar)
-            vbox = QVBoxLayout()
-            vbox.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            vbox.addWidget(info_label)
-            vbox.addWidget(content_label)
-            layout.addLayout(vbox)
+            layout.addWidget(self.content_wrapper)
             layout.addStretch()
+
+    def update_content_width(self, max_width: int):
+        """动态更新气泡内容最大宽度，响应窗口大小变化"""
+        clamped = max(40, max_width)
+        self.content_wrapper.setMaximumWidth(clamped)
 
 
 class ChatView(QWidget):
@@ -214,12 +240,34 @@ class ChatView(QWidget):
 
         QApplication.processEvents()
         self._scroll_to_bottom()
+        self._update_all_bubble_widths()
 
     def _scroll_to_bottom(self):
         """滚动到底部（最新消息）"""
         scrollbar = self.scroll.verticalScrollBar()
         if scrollbar:
             scrollbar.setValue(scrollbar.maximum())
+
+    def _update_all_bubble_widths(self):
+        """根据当前聊天面板宽度，动态更新所有消息气泡的最大宽度"""
+        viewport_width = self.scroll.viewport().width()
+        if viewport_width < 100:
+            viewport_width = self.width()
+        if viewport_width < 100 and self.parent():
+            viewport_width = self.parent().width()
+        if viewport_width < 100:
+            return
+        target_width = max(50, int(viewport_width * 0.68))
+        for i in range(self.messages_layout.count()):
+            item = self.messages_layout.itemAt(i)
+            if item and item.widget() and isinstance(item.widget(), MessageBubble):
+                item.widget().update_content_width(target_width)
+
+    def resizeEvent(self, event):
+        """窗口大小改变时重新计算气泡宽度"""
+        super().resizeEvent(event)
+        if hasattr(self, 'messages_layout'):
+            self._update_all_bubble_widths()
 
     def _on_search(self):
         """搜索聊天记录"""
@@ -244,6 +292,8 @@ class ChatView(QWidget):
                 bubble.show()
             except Exception:
                 continue
+
+        self._update_all_bubble_widths()
 
     def _on_export(self):
         """请求导出"""

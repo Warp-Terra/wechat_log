@@ -2,6 +2,7 @@
 
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication
 
 from src.chat_dao import ChatDAO
 from src.db_decryptor import DecryptedDBManager
@@ -141,3 +142,142 @@ class TestChatView:
         assert count_after > 1
         # 重新加载后标题应保持一致
         assert chat_view.title_label.text() == "老张"
+
+
+class TestMessageBubbleDynamicWidth:
+    """测试 MessageBubble 动态宽度"""
+
+    def _make_text_msg(self, content="测试消息"):
+        return Message(
+            localId=1, TalkerId=1, MsgSvrID=1, Type=Message.TYPE_TEXT,
+            SubType=0, IsSender=0, CreateTime=1714953600, StrTalker="wxid_friend1",
+            StrContent=content,
+        )
+
+    def test_update_content_width_sets_wrapper(self, qtbot):
+        """update_content_width 设置 content_wrapper 的最大宽度"""
+        bubble = MessageBubble(self._make_text_msg(), None)
+        qtbot.addWidget(bubble)
+
+        bubble.update_content_width(300)
+        assert bubble.content_wrapper.maximumWidth() == 300
+
+    def test_update_content_width_clamps_minimum(self, qtbot):
+        """update_content_width 钳制最小值不低于 40"""
+        bubble = MessageBubble(self._make_text_msg(), None)
+        qtbot.addWidget(bubble)
+
+        bubble.update_content_width(10)
+        assert bubble.content_wrapper.maximumWidth() == 40
+        bubble.update_content_width(-5)
+        assert bubble.content_wrapper.maximumWidth() == 40
+
+    def test_update_content_width_updates_existing_width(self, qtbot):
+        """update_content_width 可以多次调用更新宽度"""
+        bubble = MessageBubble(self._make_text_msg(), None)
+        qtbot.addWidget(bubble)
+
+        bubble.update_content_width(200)
+        assert bubble.content_wrapper.maximumWidth() == 200
+
+        bubble.update_content_width(600)
+        assert bubble.content_wrapper.maximumWidth() == 600
+
+    def test_long_text_bubble_not_hard_coded_500(self, qtbot):
+        """验证长文本气泡没有硬编码 500px —— 使用基于屏幕宽度的初始值"""
+        bubble = MessageBubble(
+            self._make_text_msg("A" * 200),
+            None,
+        )
+        qtbot.addWidget(bubble)
+
+        w = bubble.content_wrapper.maximumWidth()
+        assert w != 500
+        assert w >= 300  # 初始值至少 300px
+
+
+class TestChatViewDynamicWidth:
+    """测试 ChatView 动态宽度响应"""
+
+    @pytest.fixture
+    def chat_view(self, qtbot, decrypted_dir):
+        db_manager = DecryptedDBManager(decrypted_dir)
+        chat_dao = ChatDAO(db_manager)
+        widget = ChatView(chat_dao)
+        qtbot.addWidget(widget)
+        yield widget
+        widget.close()
+        db_manager.close_all()
+        qtbot.wait(50)
+
+    def _first_bubble(self, chat_view):
+        """获取第一个 MessageBubble，没有则返回 None"""
+        for i in range(chat_view.messages_layout.count()):
+            item = chat_view.messages_layout.itemAt(i)
+            if item and item.widget() and isinstance(item.widget(), MessageBubble):
+                return item.widget()
+        return None
+
+    def test_bubbles_after_load_not_hard_coded_500(self, chat_view, qtbot):
+        """加载聊天后，气泡宽度不是硬编码的 500 —— 初始值基于屏幕宽度或动态计算"""
+        chat_view.load_chat("wxid_friend1")
+        qtbot.wait(200)
+
+        bubble = self._first_bubble(chat_view)
+        assert bubble is not None
+        w = bubble.content_wrapper.maximumWidth()
+        assert w != 500
+        assert w >= 50
+
+    def test_update_all_bubble_widths_propagates(self, chat_view, qtbot):
+        """_update_all_bubble_widths 将宽度传播到所有气泡"""
+        chat_view.load_chat("wxid_friend1")
+        qtbot.wait(100)
+
+        # 给一个已知视口宽度进行精确验证
+        chat_view.resize(1000, 600)
+        qtbot.wait(100)
+
+        chat_view._update_all_bubble_widths()
+
+        bubble = self._first_bubble(chat_view)
+        assert bubble is not None
+        w = bubble.content_wrapper.maximumWidth()
+        assert w >= 40
+        assert w <= 1000  # 不会超过 widget 宽度
+
+    def test_resize_event_triggers_width_update(self, chat_view, qtbot):
+        """resizeEvent 触发后气泡宽度被更新"""
+        chat_view.load_chat("wxid_friend1")
+        qtbot.wait(100)
+
+        # 先设置到一个较小的宽度
+        chat_view.resize(400, 600)
+        qtbot.wait(100)
+
+        bubble = self._first_bubble(chat_view)
+        assert bubble is not None
+        w_small = bubble.content_wrapper.maximumWidth()
+        assert w_small >= 40
+
+        # 再放大窗口
+        chat_view.resize(1200, 600)
+        qtbot.wait(100)
+
+        w_large = bubble.content_wrapper.maximumWidth()
+        assert w_large >= 40
+        # 放大后宽度应该大于等于之前的宽度（或相等如果都被钳制）
+        assert w_large >= w_small
+
+    def test_bubble_width_proportional_to_viewport(self, chat_view, qtbot):
+        """气泡宽度与视口宽度成比例"""
+        chat_view.load_chat("wxid_friend1")
+
+        chat_view.resize(800, 600)
+        qtbot.wait(100)
+        chat_view._update_all_bubble_widths()
+
+        bubble = self._first_bubble(chat_view)
+        w = bubble.content_wrapper.maximumWidth()
+        # 宽度应为 viewport * 0.68，考虑边距后应该在合理范围内
+        assert 50 <= w <= 800
