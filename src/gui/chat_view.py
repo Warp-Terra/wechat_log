@@ -1,7 +1,7 @@
 """聊天消息展示组件"""
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QVBoxLayout,
     QWidget,
 )
@@ -32,19 +33,31 @@ class MessageBubble(QWidget):
         layout.setSpacing(10)
 
         is_me = self.message.is_from_me
-        sender_name = "我" if is_me else (self.contact.display_name if self.contact else "对方")
+        try:
+            sender_name = "我" if is_me else (self.contact.display_name if self.contact else "对方")
+        except Exception:
+            sender_name = "对方"
         time_str = self.message.datetime.strftime("%H:%M")
-        content = MessageFormatter.format_message_content(self.message)
+
+        # 安全地格式化消息内容
+        try:
+            content = MessageFormatter.format_message_content(self.message)
+        except Exception:
+            content = f"[消息类型: {self.message.Type}]"
 
         # 头像占位
-        avatar = QLabel("\U0001F464")  # 👤
+        avatar = QLabel("\U0001F464")
         avatar.setStyleSheet("font-size: 24px;")
         avatar.setFixedSize(36, 36)
 
-        # 消息内容
-        content_label = QLabel(content)
+        # 消息内容 — 使用富文本 QLabel 更稳定
+        content_label = QLabel()
+        content_label.setTextFormat(Qt.TextFormat.PlainText)
+        content_label.setText(content)
         content_label.setWordWrap(True)
-        content_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        content_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         content_label.setStyleSheet(f"""
             QLabel {{
                 background-color: {'#95EC69' if is_me else '#FFFFFF'};
@@ -56,6 +69,8 @@ class MessageBubble(QWidget):
             }}
         """)
         content_label.setMaximumWidth(500)
+        content_label.setMinimumWidth(40)
+        content_label.adjustSize()
 
         # 时间和发送者
         info_label = QLabel(f"{sender_name}  {time_str}")
@@ -111,14 +126,12 @@ class ChatView(QWidget):
 
         toolbar.addStretch()
 
-        # 搜索框
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("搜索聊天记录...")
         self.search_edit.setFixedWidth(200)
         self.search_edit.returnPressed.connect(self._on_search)
         toolbar.addWidget(self.search_edit)
 
-        # 导出按钮
         export_btn = QPushButton("导出")
         export_btn.clicked.connect(self._on_export)
         toolbar.addWidget(export_btn)
@@ -146,33 +159,41 @@ class ChatView(QWidget):
     def load_chat(self, talker: str):
         """加载聊天内容"""
         self.current_talker = talker
-        self.current_contact = self.chat_dao.get_contact_by_username(talker)
+        try:
+            self.current_contact = self.chat_dao.get_contact_by_username(talker)
+        except Exception:
+            self.current_contact = None
         self.offset = 0
         self.messages = []
 
-        # 更新标题
         name = self.current_contact.display_name if self.current_contact else talker
         self.title_label.setText(name)
 
-        # 清空现有消息
-        while self.messages_layout.count() > 1:
-            item = self.messages_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        # 加载消息
+        self._clear_bubbles()
         self._load_more_messages()
+
+    def _clear_bubbles(self):
+        """清除所有消息气泡"""
+        for i in range(self.messages_layout.count() - 1, -1, -1):
+            item = self.messages_layout.takeAt(i)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        self.messages_layout.addStretch()
 
     def _load_more_messages(self):
         """加载更多消息"""
         if not self.current_talker:
             return
 
-        new_messages = self.chat_dao.get_messages(
-            self.current_talker,
-            limit=self.limit,
-            offset=self.offset
-        )
+        try:
+            new_messages = self.chat_dao.get_messages(
+                self.current_talker,
+                limit=self.limit,
+                offset=self.offset
+            )
+        except Exception:
+            return
 
         if not new_messages:
             return
@@ -180,14 +201,25 @@ class ChatView(QWidget):
         self.offset += len(new_messages)
         self.messages.extend(new_messages)
 
-        # 添加消息气泡
         for msg in new_messages:
-            bubble = MessageBubble(msg, self.current_contact)
-            # 插入到 stretch 之前
-            self.messages_layout.insertWidget(
-                self.messages_layout.count() - 1,
-                bubble
-            )
+            try:
+                bubble = MessageBubble(msg, self.current_contact)
+                self.messages_layout.insertWidget(
+                    self.messages_layout.count() - 1,
+                    bubble
+                )
+                bubble.show()
+            except Exception:
+                continue
+
+        QApplication.processEvents()
+        self._scroll_to_bottom()
+
+    def _scroll_to_bottom(self):
+        """滚动到底部（最新消息）"""
+        scrollbar = self.scroll.verticalScrollBar()
+        if scrollbar:
+            scrollbar.setValue(scrollbar.maximum())
 
     def _on_search(self):
         """搜索聊天记录"""
@@ -195,19 +227,23 @@ class ChatView(QWidget):
         if not keyword or not self.current_talker:
             return
 
-        # 清空现有消息
-        while self.messages_layout.count() > 1:
-            item = self.messages_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        self._clear_bubbles()
 
-        results = self.chat_dao.search_messages(keyword, self.current_talker)
+        try:
+            results = self.chat_dao.search_messages(keyword, self.current_talker)
+        except Exception:
+            return
+
         for msg in results:
-            bubble = MessageBubble(msg, self.current_contact)
-            self.messages_layout.insertWidget(
-                self.messages_layout.count() - 1,
-                bubble
-            )
+            try:
+                bubble = MessageBubble(msg, self.current_contact)
+                self.messages_layout.insertWidget(
+                    self.messages_layout.count() - 1,
+                    bubble
+                )
+                bubble.show()
+            except Exception:
+                continue
 
     def _on_export(self):
         """请求导出"""
@@ -219,8 +255,4 @@ class ChatView(QWidget):
         self.current_talker = ""
         self.current_contact = None
         self.title_label.setText("请选择联系人")
-
-        while self.messages_layout.count() > 1:
-            item = self.messages_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        self._clear_bubbles()

@@ -261,37 +261,41 @@ class ChatDAO:
 
             messages = []
             for row in cursor.fetchall():
-                local_id = row[0]
-                real_sender_id = row[1]
-                server_id = row[2]
-                msg_type = row[3]
-                create_time = row[4]
-                content = row[5]
-                compress = row[6]
-                extra = row[7]
+                try:
+                    local_id = row[0]
+                    real_sender_id = row[1]
+                    server_id = row[2]
+                    msg_type = row[3]
+                    create_time = row[4]
+                    content = row[5]
+                    compress = row[6]
+                    extra = row[7]
 
-                # 判断是否自己发送
-                if is_group:
-                    is_sender = 1 if real_sender_id == my_cid else 0
-                else:
-                    is_sender = 1 if real_sender_id == 3 else 0
+                    if is_group:
+                        is_sender = 1 if real_sender_id == my_cid else 0
+                    else:
+                        is_sender = 1 if real_sender_id == 3 else 0
 
-                msg = Message(
-                    localId=local_id,
-                    TalkerId=real_sender_id,
-                    MsgSvrID=server_id,
-                    Type=msg_type,
-                    SubType=0,
-                    IsSender=is_sender,
-                    CreateTime=create_time,
-                    StrTalker=talker,
-                    StrContent=content if isinstance(content, str) else None,
-                    CompressContent=compress if isinstance(compress, bytes) else (
-                        compress.encode() if isinstance(compress, str) and compress else None
-                    ),
-                    BytesExtra=extra if isinstance(extra, bytes) else None,
-                )
-                messages.append(msg)
+                    msg = Message(
+                        localId=local_id,
+                        TalkerId=real_sender_id,
+                        MsgSvrID=server_id,
+                        Type=msg_type,
+                        SubType=0,
+                        IsSender=is_sender,
+                        CreateTime=create_time,
+                        StrTalker=talker,
+                        StrContent=content if isinstance(content, str) else (
+                            content.decode("utf-8", errors="replace") if isinstance(content, bytes) else None
+                        ),
+                        CompressContent=compress if isinstance(compress, bytes) else (
+                            compress.encode("utf-8", errors="replace") if isinstance(compress, str) and compress else None
+                        ),
+                        BytesExtra=extra if isinstance(extra, bytes) else None,
+                    )
+                    messages.append(msg)
+                except Exception:
+                    continue
 
             messages.reverse()
             return messages
