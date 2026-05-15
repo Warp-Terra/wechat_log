@@ -226,7 +226,7 @@ class DecryptedDBManager:
     """解密后的数据库管理器"""
 
     def __init__(self, decrypted_dir: Path):
-        self.decrypted_dir = decrypted_dir
+        self.decrypted_dir = Path(decrypted_dir)
         self._connections = {}
 
     def get_connection(self, relative_path: str) -> sqlite3.Connection:

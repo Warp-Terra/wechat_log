@@ -126,7 +126,7 @@ class TestDecryptedDBManager:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
         tables = [row[0] for row in cursor.fetchall()]
-        assert "Contact" in tables
+        assert "contact" in tables
 
     def test_get_connection_caches(self, manager):
         """测试连接缓存"""

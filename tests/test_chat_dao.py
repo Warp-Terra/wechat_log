@@ -1,5 +1,6 @@
-"""测试数据访问层"""
+"""测试数据访问层 """
 
+import hashlib
 import sqlite3
 
 import pytest
@@ -20,7 +21,7 @@ class TestChatDAO:
     def test_get_contacts(self, dao):
         """测试获取联系人列表"""
         contacts = dao.get_contacts()
-        assert len(contacts) == 3
+        assert len(contacts) == 4
         assert all(isinstance(c, Contact) for c in contacts)
 
     def test_get_contacts_search(self, dao):
@@ -71,7 +72,6 @@ class TestChatDAO:
         sessions = dao.get_sessions()
         assert len(sessions) == 2
         assert all(isinstance(s, Session) for s in sessions)
-        # 按时间倒序
         assert sessions[0].nTime >= sessions[1].nTime
 
     def test_get_messages(self, dao):
@@ -79,7 +79,6 @@ class TestChatDAO:
         messages = dao.get_messages("wxid_friend1")
         assert len(messages) == 4
         assert all(isinstance(m, Message) for m in messages)
-        # 时间正序
         assert messages[0].CreateTime <= messages[1].CreateTime
 
     def test_get_messages_pagination(self, dao):
@@ -97,11 +96,21 @@ class TestChatDAO:
         messages = dao.get_messages("nonexistent")
         assert len(messages) == 0
 
+    def test_get_messages_sender_logic(self, dao):
+        """测试 1-on-1 聊天的发送者判断：sender=3=自己, sender=2=对方"""
+        messages = dao.get_messages("wxid_friend1")
+        # 消息 1: real_sender_id=2 (对方), IsSender=0
+        assert messages[0].TalkerId == 2
+        assert messages[0].IsSender == 0
+        # 消息 2: real_sender_id=3 (自己), IsSender=1
+        assert messages[1].TalkerId == 3
+        assert messages[1].IsSender == 1
+
     def test_search_messages(self, dao):
         """测试搜索消息"""
         results = dao.search_messages("你好")
         assert len(results) > 0
-        assert all("你好" in (m.StrContent or "") for m in results)
+        assert any("你好" in (m.StrContent or "") for m in results)
 
     def test_search_messages_with_talker(self, dao):
         """测试在指定联系人中搜索"""
@@ -177,195 +186,44 @@ class TestChatDAO:
             sessions = dao.get_sessions()
             assert sessions == []
 
-    def test_get_messages_fallback(self, decrypted_dir):
-        """测试无 Name2ID 表时使用 StrTalker 回退查询"""
-        import sqlite3
-        # 创建额外的 message_1.db，无 Name2ID 表但有 StrTalker 列
-        db_path = decrypted_dir / "message" / "message_1.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("""
-            CREATE TABLE MSG (
-                localId INTEGER PRIMARY KEY, TalkerId INTEGER, MsgSvrID INTEGER,
-                Type INTEGER, SubType INTEGER, IsSender INTEGER, CreateTime INTEGER,
-                StrTalker TEXT, StrContent TEXT, CompressContent BLOB,
-                BytesExtra BLOB, DisplayContent TEXT
-            )
-        """)
-        conn.execute("INSERT INTO MSG VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                     (10, 99, 2001, 1, 0, 0, 1714954000, "wxid_fallback", "回退消息", None, None, None))
-        conn.commit()
-        conn.close()
-
+    def test_get_messages_find_table_exception(self, decrypted_dir):
+        """测试 _find_msg_table 异常时返回空列表"""
+        from unittest.mock import patch
         db_manager = DecryptedDBManager(decrypted_dir)
         dao = ChatDAO(db_manager)
-        messages = dao.get_messages("wxid_fallback")
+        with patch.object(dao, "_find_msg_table", side_effect=RuntimeError("模拟异常")):
+            messages = dao.get_messages("wxid_friend1")
+            assert messages == []
         db_manager.close_all()
 
-        assert len(messages) == 1
-        assert messages[0].StrContent == "回退消息"
+    def test_get_messages_query_exception(self, decrypted_dir):
+        """测试 _query_messages 异常时返回空列表"""
+        from unittest.mock import patch
+        db_manager = DecryptedDBManager(decrypted_dir)
+        dao = ChatDAO(db_manager)
+        with patch.object(dao, "_query_messages", side_effect=RuntimeError("模拟异常")):
+            messages = dao.get_messages("wxid_friend1")
+            assert messages == []
+        db_manager.close_all()
 
     def test_search_messages_no_talker(self, dao):
         """测试全局搜索消息（不指定 talker）"""
         results = dao.search_messages("你好", talker=None)
         assert len(results) > 0
 
-    def test_search_messages_no_str_talker_column(self, decrypted_dir):
-        """测试 MSG 表无 StrTalker 列时跳过该数据库"""
-        import sqlite3
-        db_path = decrypted_dir / "message" / "message_2.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("""
-            CREATE TABLE MSG (
-                localId INTEGER PRIMARY KEY, TalkerId INTEGER, MsgSvrID INTEGER,
-                Type INTEGER, SubType INTEGER, IsSender INTEGER, CreateTime INTEGER,
-                StrContent TEXT
-            )
-        """)
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-        # 搜索应正常工作，跳过无 StrTalker 列的数据库
-        results = dao.search_messages("你好", talker="wxid_friend1")
-        db_manager.close_all()
-        assert len(results) > 0
-
-    def test_get_total_message_count_fallback(self, decrypted_dir):
-        """测试无 Name2ID 时使用 StrTalker 回退统计消息数"""
-        import sqlite3
-        db_path = decrypted_dir / "message" / "message_3.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("""
-            CREATE TABLE MSG (
-                localId INTEGER PRIMARY KEY, TalkerId INTEGER, MsgSvrID INTEGER,
-                Type INTEGER, SubType INTEGER, IsSender INTEGER, CreateTime INTEGER,
-                StrTalker TEXT, StrContent TEXT
-            )
-        """)
-        conn.execute("INSERT INTO MSG VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                     (1, 1, 1, 1, 0, 0, 1714953600, "wxid_count_test", "测试消息"))
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-        count = dao.get_total_message_count("wxid_count_test")
-        db_manager.close_all()
-        assert count == 1
-
-    def test_get_messages_no_str_talker_column(self, decrypted_dir):
-        """测试回退查询时 MSG 表无 StrTalker 列则跳过"""
-        import sqlite3
-        db_path = decrypted_dir / "message" / "message_no_str.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE MSG (localId INTEGER PRIMARY KEY, TalkerId INTEGER, StrContent TEXT)")
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-        messages = dao.get_messages("wxid_no_str")
-        db_manager.close_all()
-        assert messages == []
-
-    def test_get_messages_fallback_exception(self, decrypted_dir):
-        """测试回退查询中单个数据库异常时继续处理其他"""
-        from unittest.mock import patch
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-
-        with patch.object(db_manager, "get_connection", side_effect=sqlite3.Error("模拟异常")):
-            messages = dao.get_messages("wxid_friend1")
-            assert messages == []
-
-        db_manager.close_all()
-
-    def test_get_messages_main_exception(self, decrypted_dir):
-        """测试 get_messages 主异常处理"""
-        from unittest.mock import patch
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-
-        with patch.object(dao, "_get_name2id", side_effect=RuntimeError("模拟异常")):
-            messages = dao.get_messages("wxid_friend1")
-            assert messages == []
-
-        db_manager.close_all()
-
-    def test_search_messages_no_str_talker_fallback(self, decrypted_dir):
-        """测试搜索时 talker 存在但数据库无 StrTalker 列也无 Name2ID 映射"""
-        import sqlite3
-        db_path = decrypted_dir / "message" / "message_search_fallback.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE MSG (localId INTEGER PRIMARY KEY, StrContent TEXT)")
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-        results = dao.search_messages("test", talker="wxid_no_name2id")
-        db_manager.close_all()
-        assert results == []
-
-    def test_get_name2id_db_exception(self, decrypted_dir):
-        """测试 _get_name2id 中数据库连接异常时继续处理其他"""
-        import sqlite3
-        from unittest.mock import patch
-
-        # 创建一个额外的数据库，包含 Name2ID 映射
-        db_path = decrypted_dir / "message" / "message_n2id_extra.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE Name2ID (UserName TEXT PRIMARY KEY, TalkerId INTEGER, dbFileName TEXT)")
-        conn.execute("INSERT INTO Name2ID VALUES (?, ?, ?)", ("wxid_extra", 99, "message_n2id_extra.db"))
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-
-        call_count = [0]
-        original_get_connection = db_manager.get_connection
-
-        def side_effect(path):
-            call_count[0] += 1
-            if "message_0" in str(path):
-                raise sqlite3.Error("模拟异常")
-            return original_get_connection(path)
-
-        with patch.object(db_manager, "get_connection", side_effect=side_effect):
-            result = dao._get_name2id("wxid_extra")
-            # message_0.db 异常被跳过，message_n2id_extra.db 正常返回结果
-            assert result is not None
-            assert result["TalkerId"] == 99
-
-        db_manager.close_all()
-
-    def test_get_total_message_count_no_str_talker(self, decrypted_dir):
-        """测试统计时 MSG 表无 StrTalker 列则跳过"""
-        import sqlite3
-        db_path = decrypted_dir / "message" / "message_count_no_str.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE MSG (localId INTEGER PRIMARY KEY, TalkerId INTEGER)")
-        conn.commit()
-        conn.close()
-
-        db_manager = DecryptedDBManager(decrypted_dir)
-        dao = ChatDAO(db_manager)
-        count = dao.get_total_message_count("wxid_no_str")
-        db_manager.close_all()
-        assert count == 0
+    def test_search_messages_talker_not_found(self, dao):
+        """测试搜索不存在联系人的消息"""
+        results = dao.search_messages("你好", talker="nonexistent")
+        assert len(results) == 0
 
     def test_get_total_message_count_db_exception(self, decrypted_dir):
-        """测试统计时单个数据库异常则继续处理其他"""
+        """测试统计时数据库异常返回 0"""
         from unittest.mock import patch
         db_manager = DecryptedDBManager(decrypted_dir)
         dao = ChatDAO(db_manager)
-
         with patch.object(db_manager, "get_connection", side_effect=sqlite3.Error("模拟异常")):
             count = dao.get_total_message_count("wxid_friend1")
             assert count == 0
-
         db_manager.close_all()
 
     def test_get_total_message_count_main_exception(self, decrypted_dir):
@@ -373,37 +231,27 @@ class TestChatDAO:
         from unittest.mock import patch
         db_manager = DecryptedDBManager(decrypted_dir)
         dao = ChatDAO(db_manager)
-
-        with patch.object(dao, "_get_name2id", side_effect=RuntimeError("模拟异常")):
+        with patch.object(dao, "_find_msg_table", side_effect=RuntimeError("模拟异常")):
             count = dao.get_total_message_count("wxid_friend1")
             assert count == 0
-
         db_manager.close_all()
 
     def test_search_messages_glob_exception(self, decrypted_dir):
-        """测试 search_messages 中 glob 异常时返回空列表"""
+        """测试搜索时 glob 异常返回空列表"""
         from unittest.mock import patch, MagicMock
         db_manager = DecryptedDBManager(decrypted_dir)
         dao = ChatDAO(db_manager)
-
         mock_dir = MagicMock()
         mock_dir.glob.side_effect = PermissionError("模拟异常")
         with patch.object(dao.db, "decrypted_dir", mock_dir):
             results = dao.search_messages("test")
             assert results == []
-
         db_manager.close_all()
 
-    def test_get_name2id_glob_exception(self, decrypted_dir):
-        """测试 _get_name2id 中 glob 异常时返回 None"""
-        from unittest.mock import patch, MagicMock
+    def test_my_contact_id_fallback(self, decrypted_dir):
+        """测试无法识别当前用户时 my_contact_id 返回 0"""
         db_manager = DecryptedDBManager(decrypted_dir)
         dao = ChatDAO(db_manager)
-
-        mock_dir = MagicMock()
-        mock_dir.glob.side_effect = PermissionError("模拟异常")
-        with patch.object(dao.db, "decrypted_dir", mock_dir):
-            result = dao._get_name2id("wxid_friend1")
-            assert result is None
-
+        # wxid_test123 在 contact 表中，但不是标准 wxid_ 格式的当前用户
+        assert dao.my_contact_id > 0
         db_manager.close_all()

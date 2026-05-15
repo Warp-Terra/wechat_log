@@ -1,10 +1,18 @@
-"""数据访问层：解密后数据库的查询接口（联系人、消息、会话）"""
+"""数据访问层：解密后数据库的查询接口（联系人、消息、会话）
 
+微信 4.x WCDB schema（适配实际数据库结构）：
+- contact/contact.db: {contact} 表（小写），列: username, alias, nick_name, remark, small_head_url, local_type
+- session/session.db: {SessionTable}, 列: username, sort_timestamp, summary, unread_count
+- message/message_*.db: {Msg_<md5(username)>} 表（每联系人单独分表），通过 {Name2Id} 索引
+  - real_sender_id: 私聊中 3=自己, 2=对方; 群聊中 = contact.id
+"""
+
+import hashlib
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .db_decryptor import DecryptedDBManager
 
@@ -54,7 +62,6 @@ class Message:
     BytesExtra: Optional[bytes] = None
     DisplayContent: Optional[str] = None
 
-    # 消息类型常量
     TYPE_TEXT = 1
     TYPE_IMAGE = 3
     TYPE_VOICE = 34
@@ -92,6 +99,30 @@ class ChatDAO:
 
     def __init__(self, db_manager: DecryptedDBManager):
         self.db = db_manager
+        self._my_contact_id: Optional[int] = None
+        self._username_to_contact_id: dict = {}
+        self._load_contact_ids()
+
+    def _load_contact_ids(self):
+        """预加载所有联系人的 username -> contact.id 映射"""
+        try:
+            conn = self.db.get_connection("contact/contact.db")
+            for row in conn.execute("SELECT id, username FROM contact"):
+                self._username_to_contact_id[row[1]] = row[0]
+        except Exception:
+            pass
+
+    @property
+    def my_contact_id(self) -> int:
+        """获取当前用户的 contact.id"""
+        if self._my_contact_id is not None:
+            return self._my_contact_id
+        for wxid in self._username_to_contact_id:
+            if wxid.startswith("wxid_"):
+                self._my_contact_id = self._username_to_contact_id[wxid]
+                return self._my_contact_id
+        self._my_contact_id = 0
+        return 0
 
     # ==================== 联系人查询 ====================
 
@@ -100,24 +131,21 @@ class ChatDAO:
         try:
             conn = self.db.get_connection("contact/contact.db")
             cursor = conn.cursor()
-
             if keyword:
                 sql = """
-                    SELECT UserName, Alias, NickName, Remark, Avatar, Type
-                    FROM Contact
-                    WHERE UserName LIKE ? OR Alias LIKE ? OR NickName LIKE ? OR Remark LIKE ?
-                    ORDER BY Remark, NickName
+                    SELECT username, alias, nick_name, remark, small_head_url, local_type
+                    FROM contact
+                    WHERE username LIKE ? OR alias LIKE ? OR nick_name LIKE ? OR remark LIKE ?
+                    ORDER BY remark, nick_name
                 """
                 like = f"%{keyword}%"
                 cursor.execute(sql, (like, like, like, like))
             else:
-                sql = """
-                    SELECT UserName, Alias, NickName, Remark, Avatar, Type
-                    FROM Contact
-                    ORDER BY Remark, NickName
-                """
-                cursor.execute(sql)
-
+                cursor.execute("""
+                    SELECT username, alias, nick_name, remark, small_head_url, local_type
+                    FROM contact
+                    ORDER BY remark, nick_name
+                """)
             return [Contact(*row) for row in cursor.fetchall()]
         except Exception as e:
             print(f"查询联系人失败: {e}")
@@ -129,8 +157,9 @@ class ChatDAO:
             conn = self.db.get_connection("contact/contact.db")
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT UserName, Alias, NickName, Remark, Avatar, Type FROM Contact WHERE UserName = ?",
-                (username,)
+                "SELECT username, alias, nick_name, remark, small_head_url, local_type "
+                "FROM contact WHERE username = ?",
+                (username,),
             )
             row = cursor.fetchone()
             return Contact(*row) if row else None
@@ -145,9 +174,9 @@ class ChatDAO:
             conn = self.db.get_connection("session/session.db")
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT strTalker, nTime, strContent, nUnReadCount
-                FROM Session
-                ORDER BY nTime DESC
+                SELECT username, sort_timestamp, summary, unread_count
+                FROM SessionTable
+                ORDER BY sort_timestamp DESC
             """)
             return [Session(*row) for row in cursor.fetchall()]
         except Exception as e:
@@ -156,207 +185,231 @@ class ChatDAO:
 
     # ==================== 消息查询 ====================
 
+    def _find_msg_table(self, username: str) -> Optional[Tuple[str, str]]:
+        """查找指定用户的消息表 (数据库文件, 表名)
+
+        在所有 message_*.db 中查找 Name2Id 中包含该 username 的数据库，
+        然后通过 MD5(username) 定位 Msg_<hash> 表。
+        """
+        msg_hash = hashlib.md5(username.encode()).hexdigest()
+        msg_table = f"Msg_{msg_hash}"
+        db_files = self._get_message_db_files()
+        for db_file in db_files:
+            try:
+                conn = self.db.get_connection(db_file)
+                exists = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    (msg_table,),
+                ).fetchone()
+                if exists:
+                    return (db_file, msg_table)
+            except Exception:
+                continue
+        return None
+
+    def _get_message_db_files(self) -> List[str]:
+        """获取所有 message_*.db 的相对路径"""
+        try:
+            files = []
+            for path in self.db.decrypted_dir.glob("message/message_*.db"):
+                rel = str(path.relative_to(self.db.decrypted_dir)).replace("\\", "/")
+                files.append(rel)
+            files.sort()
+            return files
+        except Exception:
+            return []
+
     def get_messages(
         self,
         talker: str,
         limit: int = 100,
-        offset: int = 0
+        offset: int = 0,
     ) -> List[Message]:
         """获取指定联系人的消息"""
-        messages = []
-
-        # 微信 4.x 的消息分散在多个 message_*.db 中
         try:
-            # 先查找 Name2ID 映射
-            name2id = self._get_name2id(talker)
+            result = self._find_msg_table(talker)
+        except Exception:
+            return []
+        if result is None:
+            return []
 
-            if name2id:
-                # 使用 Name2ID 映射查询
-                talker_id = name2id["TalkerId"]
-                db_file = name2id["dbFileName"]
-                conn = self.db.get_connection(f"message/{db_file}")
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT localId, TalkerId, MsgSvrID, Type, SubType, IsSender,
-                           CreateTime, StrTalker, StrContent, CompressContent, BytesExtra, DisplayContent
-                    FROM MSG
-                    WHERE TalkerId = ?
-                    ORDER BY CreateTime DESC
-                    LIMIT ? OFFSET ?
-                """, (talker_id, limit, offset))
-            else:
-                # 回退：遍历所有 message_*.db，使用 StrTalker 查询
-                all_messages = []
-                db_files = list(self.db.decrypted_dir.glob("message/message_*.db"))
-                for db_file in db_files:
-                    try:
-                        relative = str(db_file.relative_to(self.db.decrypted_dir))
-                        conn = self.db.get_connection(relative)
-                        cursor = conn.cursor()
-
-                        # 检查 MSG 表是否有 StrTalker 列
-                        cursor.execute("PRAGMA table_info(MSG)")
-                        columns = [col[1] for col in cursor.fetchall()]
-
-                        if "StrTalker" in columns:
-                            cursor.execute("""
-                                SELECT localId, TalkerId, MsgSvrID, Type, SubType, IsSender,
-                                       CreateTime, StrTalker, StrContent, CompressContent, BytesExtra, DisplayContent
-                                FROM MSG
-                                WHERE StrTalker = ?
-                                ORDER BY CreateTime DESC
-                                LIMIT ? OFFSET ?
-                            """, (talker, limit, offset))
-                        else:
-                            continue
-
-                        all_messages.extend(Message(*row) for row in cursor.fetchall())
-                    except Exception:
-                        continue
-
-                # 按时间排序并分页
-                all_messages.sort(key=lambda m: m.CreateTime, reverse=True)
-                paginated = all_messages[offset:offset + limit]
-                paginated.reverse()
-                return paginated
-
-            messages = [Message(*row) for row in cursor.fetchall()]
-            messages.reverse()  # 按时间正序
-
+        db_file, msg_table = result
+        try:
+            return self._query_messages(db_file, msg_table, talker, limit, offset)
         except Exception as e:
             print(f"查询消息失败 {talker}: {e}")
+            return []
 
-        return messages
+    def _query_messages(
+        self, db_file: str, msg_table: str, talker: str,
+        limit: int, offset: int = 0,
+    ) -> List[Message]:
+        """从指定 Msg_* 表查询消息"""
+        is_group = "@chatroom" in talker
+        my_cid = self.my_contact_id
+
+        try:
+            conn = self.db.get_connection(db_file)
+            cursor = conn.cursor()
+            cursor.execute(f"""
+                SELECT local_id, real_sender_id, server_id, local_type, create_time,
+                       message_content, compress_content, packed_info_data
+                FROM [{msg_table}]
+                ORDER BY create_time DESC
+                LIMIT ? OFFSET ?
+            """, (limit, offset))
+
+            messages = []
+            for row in cursor.fetchall():
+                local_id = row[0]
+                real_sender_id = row[1]
+                server_id = row[2]
+                msg_type = row[3]
+                create_time = row[4]
+                content = row[5]
+                compress = row[6]
+                extra = row[7]
+
+                # 判断是否自己发送
+                if is_group:
+                    is_sender = 1 if real_sender_id == my_cid else 0
+                else:
+                    is_sender = 1 if real_sender_id == 3 else 0
+
+                msg = Message(
+                    localId=local_id,
+                    TalkerId=real_sender_id,
+                    MsgSvrID=server_id,
+                    Type=msg_type,
+                    SubType=0,
+                    IsSender=is_sender,
+                    CreateTime=create_time,
+                    StrTalker=talker,
+                    StrContent=content if isinstance(content, str) else None,
+                    CompressContent=compress if isinstance(compress, bytes) else (
+                        compress.encode() if isinstance(compress, str) and compress else None
+                    ),
+                    BytesExtra=extra if isinstance(extra, bytes) else None,
+                )
+                messages.append(msg)
+
+            messages.reverse()
+            return messages
+        except Exception as e:
+            print(f"查询消息失败 {talker}: {e}")
+            return []
 
     def search_messages(
         self,
         keyword: str,
         talker: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
     ) -> List[Message]:
         """搜索消息"""
         results = []
         like = f"%{keyword}%"
+        is_group = "@chatroom" in (talker or "")
+        my_cid = self.my_contact_id
 
-        # 遍历所有 message_*.db
-        try:
-            db_files = list(self.db.decrypted_dir.glob("message/message_*.db"))
-        except Exception:
-            db_files = []
-
-        for db_file in db_files:
+        if talker:
+            result = self._find_msg_table(talker)
+            if result is None:
+                return []
+            db_file, msg_table = result
             try:
-                relative = str(db_file.relative_to(self.db.decrypted_dir))
-                conn = self.db.get_connection(relative)
+                conn = self.db.get_connection(db_file)
                 cursor = conn.cursor()
+                cursor.execute(f"""
+                    SELECT local_id, real_sender_id, server_id, local_type, create_time,
+                           message_content, compress_content, packed_info_data
+                    FROM [{msg_table}]
+                    WHERE message_content LIKE ?
+                    ORDER BY create_time DESC
+                    LIMIT ?
+                """, (like, limit))
+                for row in cursor.fetchall():
+                    results.append(self._row_to_message(row, talker, my_cid, is_group))
+            except Exception:
+                pass
+        else:
+            # 遍历所有 message_*.db 中的所有 Msg_* 表
+            for db_file in self._get_message_db_files():
+                try:
+                    conn = self.db.get_connection(db_file)
+                    cursor = conn.cursor()
+                    msg_tables = [
+                        r[0] for r in
+                        cursor.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'"
+                        )
+                    ]
+                    for msg_table in msg_tables:
+                        try:
+                            cursor.execute(f"""
+                                SELECT local_id, real_sender_id, server_id, local_type,
+                                       create_time, message_content, compress_content, packed_info_data
+                                FROM [{msg_table}]
+                                WHERE message_content LIKE ?
+                                ORDER BY create_time DESC
+                                LIMIT ?
+                            """, (like, limit))
+                            for row in cursor.fetchall():
+                                # 表名 Msg_<hash>，无法直接反推 username
+                                results.append(self._row_to_message(row, "", my_cid, is_group))
+                        except Exception:
+                            continue
+                except Exception:
+                    continue
 
-                # 检查 MSG 表结构
-                cursor.execute("PRAGMA table_info(MSG)")
-                columns = [col[1] for col in cursor.fetchall()]
-                has_str_talker = "StrTalker" in columns
-
-                if talker:
-                    # 先尝试 Name2ID 映射
-                    name2id = self._get_name2id(talker)
-                    if name2id:
-                        cursor.execute("""
-                            SELECT localId, TalkerId, MsgSvrID, Type, SubType, IsSender,
-                                   CreateTime, StrTalker, StrContent, CompressContent, BytesExtra, DisplayContent
-                            FROM MSG
-                            WHERE TalkerId = ? AND StrContent LIKE ?
-                            ORDER BY CreateTime DESC
-                            LIMIT ?
-                        """, (name2id["TalkerId"], like, limit))
-                    elif has_str_talker:
-                        cursor.execute("""
-                            SELECT localId, TalkerId, MsgSvrID, Type, SubType, IsSender,
-                                   CreateTime, StrTalker, StrContent, CompressContent, BytesExtra, DisplayContent
-                            FROM MSG
-                            WHERE StrTalker = ? AND StrContent LIKE ?
-                            ORDER BY CreateTime DESC
-                            LIMIT ?
-                        """, (talker, like, limit))
-                    else:
-                        continue
-                else:
-                    cursor.execute("""
-                        SELECT localId, TalkerId, MsgSvrID, Type, SubType, IsSender,
-                               CreateTime, StrTalker, StrContent, CompressContent, BytesExtra, DisplayContent
-                        FROM MSG
-                        WHERE StrContent LIKE ?
-                        ORDER BY CreateTime DESC
-                        LIMIT ?
-                    """, (like, limit))
-
-                results.extend(Message(*row) for row in cursor.fetchall())
-            except Exception as e:
-                print(f"搜索消息失败 {db_file}: {e}")
-
-        # 按时间排序
         results.sort(key=lambda m: m.CreateTime)
         return results[:limit]
 
-    def _get_name2id(self, talker: str) -> Optional[dict]:
-        """获取 Name2ID 映射"""
-        try:
-            # 尝试在所有 message_*.db 中查找
-            db_files = list(self.db.decrypted_dir.glob("message/message_*.db"))
-        except Exception:
-            return None
+    def _row_to_message(self, row: tuple, talker: str, my_cid: int, is_group: bool) -> Message:
+        """将数据库行转换为 Message 对象"""
+        local_id = row[0]
+        real_sender_id = row[1]
+        server_id = row[2]
+        msg_type = row[3]
+        create_time = row[4]
+        content = row[5]
+        compress = row[6]
+        extra = row[7]
 
-        for db_file in db_files:
-            try:
-                relative = str(db_file.relative_to(self.db.decrypted_dir))
-                conn = self.db.get_connection(relative)
-                cursor = conn.cursor()
+        if is_group:
+            is_sender = 1 if real_sender_id == my_cid else 0
+        else:
+            is_sender = 1 if real_sender_id == 3 else 0
 
-                # 检查 Name2ID 表是否存在
-                cursor.execute("""
-                    SELECT name FROM sqlite_master WHERE type='table' AND name='Name2ID'
-                """)
-                if not cursor.fetchone():
-                    continue
-
-                cursor.execute(
-                    "SELECT TalkerId, dbFileName FROM Name2ID WHERE UserName = ?",
-                    (talker,)
-                )
-                row = cursor.fetchone()
-                if row:
-                    return {"TalkerId": row[0], "dbFileName": row[1]}
-            except Exception:
-                continue
-
-        return None
+        return Message(
+            localId=local_id,
+            TalkerId=real_sender_id,
+            MsgSvrID=server_id,
+            Type=msg_type,
+            SubType=0,
+            IsSender=is_sender,
+            CreateTime=create_time,
+            StrTalker=talker,
+            StrContent=content if isinstance(content, str) else None,
+            CompressContent=compress if isinstance(compress, bytes) else (
+                compress.encode() if isinstance(compress, str) and compress else None
+            ),
+            BytesExtra=extra if isinstance(extra, bytes) else None,
+        )
 
     def get_total_message_count(self, talker: str) -> int:
         """获取指定联系人的消息总数"""
         try:
-            name2id = self._get_name2id(talker)
-            if name2id:
-                conn = self.db.get_connection(f"message/{name2id['dbFileName']}")
-                cursor = conn.cursor()
-                cursor.execute("SELECT COUNT(*) FROM MSG WHERE TalkerId = ?", (name2id["TalkerId"],))
-                return cursor.fetchone()[0]
+            result = self._find_msg_table(talker)
+        except Exception:
+            return 0
+        if result is None:
+            return 0
 
-            # 回退：遍历所有 message_*.db，使用 StrTalker 查询
-            total = 0
-            db_files = list(self.db.decrypted_dir.glob("message/message_*.db"))
-            for db_file in db_files:
-                try:
-                    relative = str(db_file.relative_to(self.db.decrypted_dir))
-                    conn = self.db.get_connection(relative)
-                    cursor = conn.cursor()
-
-                    cursor.execute("PRAGMA table_info(MSG)")
-                    columns = [col[1] for col in cursor.fetchall()]
-                    if "StrTalker" not in columns:
-                        continue
-
-                    cursor.execute("SELECT COUNT(*) FROM MSG WHERE StrTalker = ?", (talker,))
-                    total += cursor.fetchone()[0]
-                except Exception:
-                    continue
-            return total
+        db_file, msg_table = result
+        try:
+            conn = self.db.get_connection(db_file)
+            cursor = conn.cursor()
+            cursor.execute(f"SELECT COUNT(*) FROM [{msg_table}]")
+            return cursor.fetchone()[0]
         except Exception:
             return 0

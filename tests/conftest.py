@@ -1,6 +1,6 @@
 """pytest 共享 fixtures"""
 
-import json
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -21,51 +21,52 @@ def temp_dir():
 
 @pytest.fixture
 def mock_wechat_dir(temp_dir):
-    """创建模拟的微信数据目录结构"""
+    """创建模拟的微信数据目录结构（WCDB 4.x 真实 schema）"""
     wechat_dir = temp_dir / "xwechat_files" / "wxid_test123"
     db_storage = wechat_dir / "db_storage"
     db_storage.mkdir(parents=True)
 
-    # 创建模拟的数据库文件
     (db_storage / "contact").mkdir()
     (db_storage / "message").mkdir()
     (db_storage / "session").mkdir()
 
-    # 创建明文测试数据库
+    # --- contact.db ---
     conn = sqlite3.connect(str(db_storage / "contact" / "contact.db"))
     conn.execute("""
-        CREATE TABLE Contact (
-            UserName TEXT PRIMARY KEY,
-            Alias TEXT,
-            NickName TEXT,
-            Remark TEXT,
-            Avatar TEXT,
-            Type INTEGER
+        CREATE TABLE contact (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT,
+            alias TEXT,
+            nick_name TEXT,
+            remark TEXT,
+            small_head_url TEXT,
+            local_type INTEGER
         )
     """)
     conn.executemany(
-        "INSERT INTO Contact VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO contact (username, alias, nick_name, remark, small_head_url, local_type) VALUES (?, ?, ?, ?, ?, ?)",
         [
             ("wxid_friend1", "friend1", "朋友一", "老张", "", 1),
             ("wxid_friend2", "friend2", "朋友二", "", "", 1),
             ("wxid_group1", "", "测试群", "", "", 2),
+            ("wxid_test123", "", "我", "", "", 1),
         ]
     )
     conn.commit()
     conn.close()
 
-    # 创建 session 数据库
+    # --- session.db ---
     conn = sqlite3.connect(str(db_storage / "session" / "session.db"))
     conn.execute("""
-        CREATE TABLE Session (
-            strTalker TEXT,
-            nTime INTEGER,
-            strContent TEXT,
-            nUnReadCount INTEGER
+        CREATE TABLE SessionTable (
+            username TEXT,
+            sort_timestamp INTEGER,
+            summary TEXT,
+            unread_count INTEGER
         )
     """)
     conn.executemany(
-        "INSERT INTO Session VALUES (?, ?, ?, ?)",
+        "INSERT INTO SessionTable VALUES (?, ?, ?, ?)",
         [
             ("wxid_friend1", 1714953600, "最近消息1", 2),
             ("wxid_group1", 1714953000, "最近消息2", 0),
@@ -74,39 +75,38 @@ def mock_wechat_dir(temp_dir):
     conn.commit()
     conn.close()
 
-    # 创建 message 数据库
+    # --- message_0.db ---
     conn = sqlite3.connect(str(db_storage / "message" / "message_0.db"))
     conn.execute("""
-        CREATE TABLE MSG (
-            localId INTEGER PRIMARY KEY,
-            TalkerId INTEGER,
-            MsgSvrID INTEGER,
-            Type INTEGER,
-            SubType INTEGER,
-            IsSender INTEGER,
-            CreateTime INTEGER,
-            StrTalker TEXT,
-            StrContent TEXT,
-            CompressContent BLOB,
-            BytesExtra BLOB,
-            DisplayContent TEXT
+        CREATE TABLE Name2Id (
+            user_name TEXT,
+            is_session INTEGER
         )
     """)
-    conn.execute("""
-        CREATE TABLE Name2ID (
-            UserName TEXT PRIMARY KEY,
-            TalkerId INTEGER,
-            dbFileName TEXT
+    conn.execute("INSERT INTO Name2Id VALUES ('wxid_friend1', 1)")
+    conn.execute("INSERT INTO Name2Id VALUES ('wxid_test123', 0)")
+
+    # 创建 wxid_friend1 的 Msg_<md5> 表
+    tbl = f"Msg_{hashlib.md5(b'wxid_friend1').hexdigest()}"
+    conn.execute(f"""
+        CREATE TABLE [{tbl}] (
+            local_id INTEGER PRIMARY KEY,
+            real_sender_id INTEGER,
+            server_id INTEGER,
+            local_type INTEGER,
+            create_time INTEGER,
+            message_content TEXT,
+            compress_content TEXT,
+            packed_info_data BLOB
         )
     """)
-    conn.execute("INSERT INTO Name2ID VALUES (?, ?, ?)", ("wxid_friend1", 1, "message_0.db"))
     conn.executemany(
-        "INSERT INTO MSG VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT INTO [{tbl}] VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         [
-            (1, 1, 1001, 1, 0, 0, 1714953600, "wxid_friend1", "你好！", None, None, None),
-            (2, 1, 1002, 1, 0, 1, 1714953660, "wxid_friend1", "你好，有什么可以帮你的？", None, None, None),
-            (3, 1, 1003, 3, 0, 0, 1714953720, "wxid_friend1", "", None, None, None),
-            (4, 1, 1004, 49, 5, 0, 1714953780, "wxid_friend1", "<msg><appmsg><title>示例链接</title><url>https://example.com</url></appmsg></msg>", None, None, None),
+            (1, 2, 1001, 1, 1714953600, "你好！", None, None),
+            (2, 3, 1002, 1, 1714953660, "你好，有什么可以帮你的？", None, None),
+            (3, 2, 1003, 3, 1714953720, "", None, None),
+            (4, 2, 1004, 49, 1714953780, "<msg><appmsg><title>示例链接</title><url>https://example.com</url></appmsg></msg>", None, None),
         ]
     )
     conn.commit()
@@ -117,18 +117,10 @@ def mock_wechat_dir(temp_dir):
 
 @pytest.fixture
 def decrypted_dir(temp_dir, mock_wechat_dir):
-    """创建解密后的数据库目录（复用 mock_wechat_dir 的结构）"""
-    decrypted = temp_dir / "decrypted"
-    decrypted.mkdir()
-
-    # 复制 contact
+    """创建解密后的数据库目录（复用 mock_wechat_dir 的 db_storage 结构）"""
     import shutil
-    shutil.copytree(mock_wechat_dir / "db_storage" / "contact", decrypted / "contact")
-    shutil.copytree(mock_wechat_dir / "db_storage" / "session", decrypted / "session")
-    shutil.copytree(mock_wechat_dir / "db_storage" / "message", decrypted / "message")
-
+    decrypted = temp_dir / "decrypted"
+    shutil.copytree(mock_wechat_dir / "db_storage", decrypted)
     yield decrypted
-
-    # 清理：关闭可能打开的数据库连接，确保临时目录能被删除
     import gc
     gc.collect()
