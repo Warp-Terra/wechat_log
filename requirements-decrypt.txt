@@ -1,0 +1,5 @@
+# 解密依赖 — 仅用于 WSL2 / Linux / macOS
+# sqlcipher3-binary 没有 Windows 预编译包
+
+sqlcipher3-binary>=0.5.0
+pymem>=1.13.0

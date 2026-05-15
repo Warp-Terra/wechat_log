@@ -1,0 +1,23 @@
+# ========== 核心依赖（Windows / 通用）==========
+# GUI
+PyQt6>=6.4.0
+
+# Image processing
+Pillow>=9.0.0
+
+# Compression
+zstandard>=0.21.0
+
+# Export
+Jinja2>=3.1.0
+markdown>=3.4.0
+
+# Utilities
+python-dateutil>=2.8.0
+
+# 内存扫描与解密（Windows 必需）
+pymem>=1.13.0
+pycryptodome>=3.20.0
+
+# ========== PDF 导出依赖（可选，Windows 需 GTK）==========
+WeasyPrint>=59.0
